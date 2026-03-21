@@ -29,7 +29,11 @@ public class SketchProcessor
     public float AngleSnapDeg = 45f;
 
     /// Endpoints closer than this (in metres) are merged into one.
-    public float MergeEndpointDist = 0.45f;
+    public float MergeEndpointDist = 0.6f;
+
+    /// If the two open ends of an unfinished polygon are within this distance,
+    /// they are snapped together to form a closed room automatically.
+    public float AutoCloseThresh = 1.5f;
 
     /// Grid cell size — must match GridSystem.gridSize.
     public float GridSize = 0.5f;
@@ -62,10 +66,13 @@ public class SketchProcessor
         // 4. Merge nearby endpoints (connects strokes)
         allSegments = MergeEndpoints(allSegments, MergeEndpointDist);
 
-        // 5. Grid snap
+        // 5. Auto-close: if the polygon has exactly 2 open ends close together, connect them
+        allSegments = AutoClose(allSegments, AutoCloseThresh);
+
+        // 6. Grid snap
         allSegments = GridSnapAll(allSegments, GridSize);
 
-        // 6. Remove short / duplicate segments
+        // 7. Remove short / duplicate segments
         allSegments = FilterSegments(allSegments, GridSize * 0.4f);
 
         return allSegments;
@@ -262,6 +269,46 @@ public class SketchProcessor
             }
             if (!dup) result.Add((a, b));
         }
+        return result;
+    }
+
+    // ── step 5: auto-close open polygon ──────────────────────────────────────
+
+    /// Finds the two open endpoints of a near-closed polygon and connects them
+    /// with a closing segment so the room has no gap.
+    /// An "open end" is an endpoint that appears only once across all segments.
+    List<(Vector3, Vector3)> AutoClose(List<(Vector3, Vector3)> segs, float thresh)
+    {
+        if (segs.Count < 2) return segs;
+
+        // Count how many times each endpoint appears (merged with tolerance).
+        var pts    = new List<Vector3>();
+        var counts = new List<int>();
+
+        void Tally(Vector3 p)
+        {
+            float tol = MergeEndpointDist * 0.5f;
+            for (int i = 0; i < pts.Count; i++)
+            {
+                if (Dist2D(pts[i], p) < tol) { counts[i]++; return; }
+            }
+            pts.Add(p);
+            counts.Add(1);
+        }
+
+        foreach (var (a, b) in segs) { Tally(a); Tally(b); }
+
+        // Open ends appear exactly once (they connect to only one segment).
+        var openEnds = new List<Vector3>();
+        for (int i = 0; i < pts.Count; i++)
+            if (counts[i] == 1) openEnds.Add(pts[i]);
+
+        // Need exactly 2 open ends within the auto-close threshold.
+        if (openEnds.Count != 2) return segs;
+        if (Dist2D(openEnds[0], openEnds[1]) > thresh) return segs;
+
+        // Add a straight closing segment between the two open ends.
+        var result = new List<(Vector3, Vector3)>(segs) { (openEnds[0], openEnds[1]) };
         return result;
     }
 
