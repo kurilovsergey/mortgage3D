@@ -23,12 +23,22 @@ public class WallBuilder : MonoBehaviour
     public bool IsActive   { get; set; } = false;
     public bool IsMoveMode { get; set; } = false;
 
+    /// When true, walls snap only to 0°/90° (no 45° diagonals).
+    public bool OrthogonalLock { get; set; } = false;
+
     // ── room detection ────────────────────────────────────────────────────────
     public RoomDetector RoomDetector { get; } = new();
 
     // ── snap type ─────────────────────────────────────────────────────────────
     public enum SnapType { Grid, Angle, Endpoint, Alignment }
     public SnapType LastSnap { get; private set; } = SnapType.Grid;
+
+    // Preview wall length exposed so AppManager can show it in the UI.
+    public float PreviewLength { get; private set; } = 0f;
+
+    // True when the current end-point is snapping to an existing endpoint
+    // (i.e. the user is about to close / connect the contour).
+    public bool IsClosingSnap { get; private set; } = false;
 
     // ── state ─────────────────────────────────────────────────────────────────
     private bool    placing    = false;
@@ -52,16 +62,36 @@ public class WallBuilder : MonoBehaviour
     private readonly List<LineRenderer> guideLinePool = new();
     private Material guideLineMat;
 
+    // Sketch-view overlay lines (shown instead of 3D walls in Sketch mode)
+    private readonly List<LineRenderer> _sketchLines = new();
+    private Material _sketchLineMat;
+    private bool     _sketchView = false;
+
+    // ── room completion proposal ───────────────────────────────────────────────
+    public bool HasProposal { get; private set; } = false;
+
+    // Exposed so AppManager can project button to world space
+    public Vector3 PropWorldCenter { get; private set; }
+
+    private Vector3    _propF1, _propT1;   // first proposed wall
+    private Vector3    _propF2, _propT2;   // second proposed wall (L-shape only)
+    private bool       _propHasSecond;
+    private GameObject _propGhostA;
+    private GameObject _propGhostB;
+    private Material   _propMat;
+
     // Room floor meshes
     private readonly List<GameObject> roomFloors = new();
     private static readonly Color[] RoomColors =
     {
-        new(0.72f, 0.72f, 0.74f), // neutral gray
-        new(0.70f, 0.72f, 0.74f), // cool gray
-        new(0.72f, 0.74f, 0.72f), // green-gray
-        new(0.74f, 0.72f, 0.72f), // warm gray
-        new(0.72f, 0.70f, 0.74f), // purple-gray
-        new(0.74f, 0.73f, 0.70f), // yellow-gray
+        new(0.55f, 0.80f, 0.90f), // light blue
+        new(0.60f, 0.85f, 0.65f), // light green
+        new(1.00f, 0.85f, 0.50f), // light yellow
+        new(0.95f, 0.65f, 0.60f), // light salmon
+        new(0.80f, 0.65f, 0.90f), // light purple
+        new(0.60f, 0.90f, 0.85f), // light cyan
+        new(1.00f, 0.75f, 0.55f), // light orange
+        new(0.75f, 0.90f, 0.60f), // light lime
     };
 
     private Camera cam;
@@ -94,6 +124,13 @@ public class WallBuilder : MonoBehaviour
 
     void Update()
     {
+        // Pulse the proposal ghost walls regardless of IsActive
+        if (HasProposal && _propMat != null)
+        {
+            float t = 0.45f + 0.55f * Mathf.Abs(Mathf.Sin(Time.time * 3.5f));
+            _propMat.color = Color.Lerp(new Color(0.15f, 0.55f, 1f), new Color(0.55f, 0.90f, 1f), t);
+        }
+
         if (!IsActive)
         {
             CancelMove();
@@ -148,6 +185,7 @@ public class WallBuilder : MonoBehaviour
             if (IsOverUIPanel(touch.position)) return;
             startPoint = touchSnapped;
             placing    = true;
+            ClearProposal();
             MoveStartMarker(startPoint);
         }
 
@@ -190,6 +228,7 @@ public class WallBuilder : MonoBehaviour
             {
                 startPoint = mouseSnapped;
                 placing    = true;
+                ClearProposal();
                 MoveStartMarker(startPoint);
             }
         }
@@ -260,8 +299,10 @@ public class WallBuilder : MonoBehaviour
 
     Vector3 SmartSnap(Vector3 raw, Vector3? fromPoint, out SnapType snapType)
     {
-        // 1. Endpoint snap (highest priority)
-        float   bestEP  = endpointSnapDist;
+        // 1. Endpoint snap (highest priority).
+        // Use a larger radius when placing so users can close rooms more easily.
+        float   epRadius = placing ? endpointSnapDist * 1.6f : endpointSnapDist;
+        float   bestEP   = epRadius;
         Vector3 epResult = Vector3.zero;
         bool    foundEP  = false;
         foreach (var sp in snapPoints)
@@ -269,7 +310,16 @@ public class WallBuilder : MonoBehaviour
             float d = Vector3.Distance(raw, sp);
             if (d < bestEP) { bestEP = d; epResult = sp; foundEP = true; }
         }
-        if (foundEP) { snapType = SnapType.Endpoint; return epResult; }
+        if (foundEP)
+        {
+            // IsClosingSnap = true when the snapped endpoint is different from startPoint
+            // (i.e. user is connecting to an existing wall, potentially closing a room).
+            IsClosingSnap = fromPoint.HasValue &&
+                            Vector3.Distance(epResult, fromPoint.Value) > 0.05f;
+            snapType = SnapType.Endpoint;
+            return epResult;
+        }
+        IsClosingSnap = false;
 
         // 2. Alignment snap (guide-line axes)
         if (TryAlignSnap(raw, fromPoint, out Vector3 alignResult))
@@ -350,9 +400,10 @@ public class WallBuilder : MonoBehaviour
         Vector3 dir = raw - from;
         float   len = new Vector2(dir.x, dir.z).magnitude;
         if (len < 0.01f) return raw;
-        float angle        = Mathf.Atan2(dir.x, dir.z) * Mathf.Rad2Deg;
-        float snappedAngle = Mathf.Round(angle / angleSnapDeg) * angleSnapDeg;
-        float rad          = snappedAngle * Mathf.Deg2Rad;
+        float angle    = Mathf.Atan2(dir.x, dir.z) * Mathf.Rad2Deg;
+        float step     = OrthogonalLock ? 90f : angleSnapDeg;
+        float snapped  = Mathf.Round(angle / step) * step;
+        float rad      = snapped * Mathf.Deg2Rad;
         return from + new Vector3(Mathf.Sin(rad), 0f, Mathf.Cos(rad)) * len;
     }
 
@@ -514,6 +565,7 @@ public class WallBuilder : MonoBehaviour
                 previewWall.GetComponent<Renderer>().material = previewMaterial;
         }
         float dist = Vector3.Distance(from, to);
+        PreviewLength = dist;
         if (dist < 0.05f) { previewWall.SetActive(false); return; }
         previewWall.SetActive(true);
         ApplyWallTransform(previewWall.transform, from, to);
@@ -526,19 +578,37 @@ public class WallBuilder : MonoBehaviour
         snapIndicator.SetActive(true);
         snapIndicator.transform.position = pos + Vector3.up * 0.02f;
 
-        Color c = snapType switch
+        Color c;
+        float size;
+        if (IsClosingSnap)
         {
-            SnapType.Endpoint  => new Color(0.1f, 0.9f, 0.3f),
-            SnapType.Angle     => new Color(1.0f, 0.8f, 0.1f),
-            SnapType.Alignment => new Color(0.2f, 0.8f, 1.0f),
-            _                  => new Color(0.9f, 0.9f, 0.9f),
-        };
-        float size = (snapType == SnapType.Endpoint || snapType == SnapType.Alignment) ? 0.35f : 0.22f;
-        snapIndicator.transform.localScale = Vector3.one * size;
+            // Bright pulsing green ring — user is about to close / connect the room.
+            float pulse = 0.5f + 0.5f * Mathf.Sin(Time.time * 8f);
+            c    = Color.Lerp(new Color(0.0f, 1.0f, 0.4f), new Color(0.6f, 1.0f, 0.2f), pulse);
+            size = 0.55f;
+        }
+        else
+        {
+            c = snapType switch
+            {
+                SnapType.Endpoint  => new Color(0.1f, 0.9f, 0.3f),
+                SnapType.Angle     => new Color(1.0f, 0.8f, 0.1f),
+                SnapType.Alignment => new Color(0.2f, 0.8f, 1.0f),
+                _                  => new Color(0.9f, 0.9f, 0.9f),
+            };
+            size = (snapType == SnapType.Endpoint || snapType == SnapType.Alignment) ? 0.35f : 0.22f;
+        }
+        snapIndicator.transform.localScale = new Vector3(size, 0.04f, size);
         snapIndicator.GetComponent<Renderer>().material.color = c;
     }
 
-    void HideMarkers() { startMarker.SetActive(false); snapIndicator.SetActive(false); }
+    void HideMarkers()
+    {
+        startMarker.SetActive(false);
+        snapIndicator.SetActive(false);
+        IsClosingSnap = false;
+        PreviewLength = 0f;
+    }
 
     void MoveStartMarker(Vector3 pos)
     {
@@ -581,6 +651,7 @@ public class WallBuilder : MonoBehaviour
         RoomDetector.Rebuild(walls);
         Debug.Log($"[RoomDetector] После добавления стены #{walls.Count}: найдено комнат = {RoomDetector.Rooms.Count}");
         UpdateRoomFloors();
+        UpdateProposal();
     }
 
     // ── room floors ───────────────────────────────────────────────────────────
@@ -811,6 +882,17 @@ public class WallBuilder : MonoBehaviour
         float sh = Screen.height;
         if (screenPos.y > sh - AppManager.UITopHeight) return true;
         if (screenPos.y < AppManager.UIBottomHeight)   return true;
+        // Block taps that land on the floating proposal button
+        if (AppManager.ProposalButtonActive)
+        {
+            // AppManager.ProposalButtonRect is in IMGUI coords (Y from top).
+            // Input screenPos has Y from bottom — convert.
+            Rect r = AppManager.ProposalButtonRect;
+            float inputY = sh - screenPos.y;   // flip to IMGUI Y
+            if (screenPos.x >= r.x && screenPos.x <= r.x + r.width &&
+                inputY       >= r.y && inputY       <= r.y + r.height)
+                return true;
+        }
         return false;
     }
 
@@ -879,6 +961,7 @@ public class WallBuilder : MonoBehaviour
         RoomDetector.Rebuild(walls);
         Debug.Log($"[RoomDetector] После Undo (стен: {walls.Count}): найдено комнат = {RoomDetector.Rooms.Count}");
         UpdateRoomFloors();
+        UpdateProposal();
     }
 
     void RemoveSnapPointIfUnused(Vector3 p, int skipIdx)
@@ -905,10 +988,90 @@ public class WallBuilder : MonoBehaviour
         RoomDetector.Rebuild(walls);
         Debug.Log("[RoomDetector] Clear: комнат = 0");
         UpdateRoomFloors();
+        ClearProposal();
         StopPlacing();
     }
 
     public int WallCount => walls.Count;
+
+    /// <summary>
+    /// Switches between full 3D view and flat 2D sketch overlay.
+    /// When on=true: hides wall meshes and room floors, draws thin lines at floor level.
+    /// When on=false: restores all 3D geometry.
+    /// </summary>
+    public void SetSketchView(bool on)
+    {
+        if (_sketchView == on) return;
+        _sketchView = on;
+
+        if (on)
+        {
+            if (_sketchLineMat == null) _sketchLineMat = BuildSketchLineMat();
+
+            foreach (var w in walls)
+                if (w != null) w.GetComponent<Renderer>().enabled = false;
+
+            foreach (var rf in roomFloors)
+                if (rf != null) rf.SetActive(false);
+
+            RebuildSketchLines();
+        }
+        else
+        {
+            foreach (var w in walls)
+                if (w != null) w.GetComponent<Renderer>().enabled = true;
+
+            foreach (var rf in roomFloors)
+                if (rf != null) rf.SetActive(true);
+
+            ClearSketchLines();
+        }
+    }
+
+    void RebuildSketchLines()
+    {
+        ClearSketchLines();
+        foreach (var w in walls)
+        {
+            if (w == null) continue;
+            var (a, b) = GetEndpoints(walls.IndexOf(w));
+            _sketchLines.Add(CreateSketchLine(a, b));
+        }
+    }
+
+    void ClearSketchLines()
+    {
+        foreach (var lr in _sketchLines)
+            if (lr != null) Destroy(lr.gameObject);
+        _sketchLines.Clear();
+    }
+
+    LineRenderer CreateSketchLine(Vector3 a, Vector3 b)
+    {
+        var go = new GameObject("SketchWallLine");
+        var lr = go.AddComponent<LineRenderer>();
+        lr.material          = _sketchLineMat;
+        lr.useWorldSpace     = true;
+        lr.startWidth        = wallThickness;
+        lr.endWidth          = wallThickness;
+        lr.numCapVertices    = 4;
+        lr.positionCount     = 2;
+        lr.SetPosition(0, a + Vector3.up * 0.01f);
+        lr.SetPosition(1, b + Vector3.up * 0.01f);
+        lr.shadowCastingMode = UnityEngine.Rendering.ShadowCastingMode.Off;
+        lr.receiveShadows    = false;
+        return lr;
+    }
+
+    static Material BuildSketchLineMat()
+    {
+        var shader = Shader.Find("Universal Render Pipeline/Unlit")
+                  ?? Shader.Find("Unlit/Color")
+                  ?? Shader.Find("Sprites/Default");
+        var mat = new Material(shader);
+        mat.color = new Color(0.15f, 0.28f, 0.60f, 1f); // dark blue
+        return mat;
+    }
 
     public string GetPointsExport()
     {
@@ -928,6 +1091,7 @@ public class WallBuilder : MonoBehaviour
 
         sb.AppendLine();
         sb.AppendLine("--- Стены (начало -> конец) ---");
+        const float pointMatchTol = 0.15f;
         for (int i = 0; i < walls.Count; i++)
         {
             var t  = walls[i].transform;
@@ -935,7 +1099,11 @@ public class WallBuilder : MonoBehaviour
             Vector3 a = t.position - t.forward * hl;
             Vector3 b = t.position + t.forward * hl;
             float len = t.localScale.z;
-            sb.AppendLine($"С{i + 1}: ({a.x:F2}; {a.z:F2}) -> ({b.x:F2}; {b.z:F2})  [{len:F2} м]");
+            int ta = IndexOfPointNear(snapPoints, a, pointMatchTol);
+            int tb = IndexOfPointNear(snapPoints, b, pointMatchTol);
+            string labelA = ta >= 0 ? $"T{ta + 1}" : "?";
+            string labelB = tb >= 0 ? $"T{tb + 1}" : "?";
+            sb.AppendLine($"С{i + 1}: {labelA} -> {labelB}   ({a.x:F2}; {a.z:F2}) -> ({b.x:F2}; {b.z:F2})  [{len:F2} м]");
         }
 
         sb.AppendLine();
@@ -962,10 +1130,171 @@ public class WallBuilder : MonoBehaviour
         return sb.ToString();
     }
 
+    static int IndexOfPointNear(List<Vector3> points, Vector3 p, float tol)
+    {
+        float tolSq = tol * tol;
+        for (int i = 0; i < points.Count; i++)
+        {
+            var q = points[i];
+            float dx = q.x - p.x, dz = q.z - p.z;
+            if (dx * dx + dz * dz <= tolSq)
+                return i;
+        }
+        return -1;
+    }
+
     Material QuickMat(Color c)
     {
         var m = new Material(Shader.Find("Universal Render Pipeline/Lit") ?? Shader.Find("Standard"));
         m.color = c;
         return m;
+    }
+
+    // ── room completion proposal ───────────────────────────────────────────────
+
+    /// <summary>
+    /// Accepts the current room-completion proposal and adds the proposed walls.
+    /// </summary>
+    public void AcceptProposal()
+    {
+        if (!HasProposal) return;
+
+        Vector3 f1 = _propF1, t1 = _propT1;
+        Vector3 f2 = _propF2, t2 = _propT2;
+        bool    hasSecond = _propHasSecond;
+
+        ClearProposal();
+
+        FinalizeWall(f1, t1);
+        if (hasSecond) FinalizeWall(f2, t2);
+    }
+
+    public void ClearProposal()
+    {
+        HasProposal = false;
+        if (_propGhostA != null) { Destroy(_propGhostA); _propGhostA = null; }
+        if (_propGhostB != null) { Destroy(_propGhostB); _propGhostB = null; }
+    }
+
+    /// <summary>
+    /// Analyses the current wall graph for an open chain of 2 walls (L-shape)
+    /// or 3 walls (U-shape) and, if found, creates blinking ghost walls showing
+    /// the missing sides of the rectangle.
+    /// </summary>
+    void UpdateProposal()
+    {
+        ClearProposal();
+
+        int n = walls.Count;
+        if (n < 2) return;
+
+        // ── Build endpoint clusters ────────────────────────────────────────────
+        float snapR = endpointSnapDist * 0.9f;
+        var   pts   = new List<Vector3>();
+        var   epF   = new int[n];
+        var   epT   = new int[n];
+
+        int Cluster(Vector3 p)
+        {
+            for (int k = 0; k < pts.Count; k++)
+                if (Vector3.Distance(pts[k], p) < snapR) return k;
+            pts.Add(p);
+            return pts.Count - 1;
+        }
+
+        for (int i = 0; i < n; i++)
+        {
+            var (f, t) = GetEndpoints(i);
+            epF[i] = Cluster(f);
+            epT[i] = Cluster(t);
+        }
+
+        int V      = pts.Count;
+        var degree = new int[V];
+        for (int i = 0; i < n; i++) { degree[epF[i]]++; degree[epT[i]]++; }
+
+        // Need exactly 2 open ends (degree 1) — simple open chain
+        var openEnds = new List<int>();
+        for (int v = 0; v < V; v++)
+            if (degree[v] == 1) openEnds.Add(v);
+
+        if (openEnds.Count != 2) return;
+
+        // ── Walk the chain from one open end to the other ─────────────────────
+        // All interior vertices have degree 2, so the walk is unambiguous.
+        var chain   = new List<int> { openEnds[0] };
+        var visited = new HashSet<int> { openEnds[0] };
+
+        while (true)
+        {
+            int cur  = chain[chain.Count - 1];
+            int next = -1;
+            for (int i = 0; i < n; i++)
+            {
+                int nb = -1;
+                if (epF[i] == cur && !visited.Contains(epT[i])) nb = epT[i];
+                else if (epT[i] == cur && !visited.Contains(epF[i])) nb = epF[i];
+                if (nb >= 0) { next = nb; break; }
+            }
+            if (next < 0) break;
+            chain.Add(next);
+            visited.Add(next);
+        }
+
+        int chainWalls = chain.Count - 1;  // number of walls in the chain
+
+        // ── L-shape: 2 walls → propose 2 walls to close a rectangle ──────────
+        if (chainWalls == 2)
+        {
+            Vector3 A = pts[chain[0]];
+            Vector3 B = pts[chain[1]];   // corner
+            Vector3 C = pts[chain[2]];
+
+            // Require near-90° angle at B (within 35°)
+            Vector2 dBA = new Vector2(A.x - B.x, A.z - B.z).normalized;
+            Vector2 dBC = new Vector2(C.x - B.x, C.z - B.z).normalized;
+            float   dot = Vector2.Dot(dBA, dBC);
+            if (Mathf.Abs(Mathf.Acos(Mathf.Clamp(dot, -1f, 1f)) * Mathf.Rad2Deg - 90f) > 35f)
+                return;
+
+            Vector3 D = A + C - B;
+            D.y = 0f;
+
+            _propF1 = C; _propT1 = D;
+            _propF2 = D; _propT2 = A;
+            _propHasSecond  = true;
+            HasProposal     = true;
+            // Center = midpoint of the two ghost walls combined
+            PropWorldCenter = (_propF1 + _propT1 + _propF2 + _propT2) * 0.25f;
+        }
+        // ── U-shape: 3 walls → propose 1 closing wall ─────────────────────────
+        else if (chainWalls == 3)
+        {
+            _propF1 = pts[chain[chain.Count - 1]];
+            _propT1 = pts[chain[0]];
+            _propHasSecond  = false;
+            HasProposal     = true;
+            PropWorldCenter = (_propF1 + _propT1) * 0.5f;
+        }
+
+        if (!HasProposal) return;
+
+        // ── Build ghost wall material and objects ─────────────────────────────
+        if (_propMat == null)
+            _propMat = new Material(Shader.Find("Universal Render Pipeline/Lit") ?? Shader.Find("Standard"));
+
+        _propGhostA = CreateGhostWall(_propF1, _propT1);
+        if (_propHasSecond)
+            _propGhostB = CreateGhostWall(_propF2, _propT2);
+    }
+
+    GameObject CreateGhostWall(Vector3 from, Vector3 to)
+    {
+        var go = GameObject.CreatePrimitive(PrimitiveType.Cube);
+        go.name = "ProposalWall";
+        Destroy(go.GetComponent<Collider>());
+        go.GetComponent<Renderer>().material = _propMat;
+        ApplyWallTransform(go.transform, from, to);
+        return go;
     }
 }

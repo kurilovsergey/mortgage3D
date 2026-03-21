@@ -22,6 +22,7 @@ public class FreehandDrawer : MonoBehaviour
     private Camera _cam;
 
     private bool          _drawing;
+    private int           _drawingFingerId = -1;
     private List<Vector3> _currentStroke = new();
 
     private readonly List<List<Vector3>> _strokes       = new();
@@ -38,6 +39,31 @@ public class FreehandDrawer : MonoBehaviour
     public int StrokeCount => _strokes.Count + (_drawing ? 1 : 0);
 
     public void SetCamera(Camera cam) => _cam = cam;
+
+    /// Remove the last completed stroke (Undo in Sketch mode).
+    public void UndoLastStroke()
+    {
+        // If currently drawing — cancel it
+        if (_drawing)
+        {
+            _drawing = false;
+            if (_activeRenderer != null) Destroy(_activeRenderer.gameObject);
+            _activeRenderer = null;
+            _currentStroke.Clear();
+            _drawingFingerId = -1;
+            return;
+        }
+
+        if (_strokes.Count == 0) return;
+
+        int last = _strokes.Count - 1;
+        _strokes.RemoveAt(last);
+        if (last < _lineRenderers.Count)
+        {
+            if (_lineRenderers[last] != null) Destroy(_lineRenderers[last].gameObject);
+            _lineRenderers.RemoveAt(last);
+        }
+    }
 
     /// Remove all drawn strokes (called when leaving Sketch mode).
     public void ClearStrokes()
@@ -88,40 +114,62 @@ public class FreehandDrawer : MonoBehaviour
 
     void HandleTouch()
     {
-        if (Input.touchCount == 0)
+        // If already drawing, look for our specific finger by ID
+        if (_drawing)
         {
-            FinishCurrentStroke();
-            return;
-        }
+            Touch? activeTouch = null;
+            for (int i = 0; i < Input.touchCount; i++)
+            {
+                if (Input.GetTouch(i).fingerId == _drawingFingerId)
+                {
+                    activeTouch = Input.GetTouch(i);
+                    break;
+                }
+            }
 
-        // Multi-touch (e.g. pinch-zoom) — stop drawing, don't interfere
-        if (Input.touchCount > 1)
-        {
-            FinishCurrentStroke();
-            return;
-        }
-
-        Touch t = Input.GetTouch(0);
-
-        if (IsOverUI(t.position))
-        {
-            FinishCurrentStroke();
-            return;
-        }
-
-        switch (t.phase)
-        {
-            case TouchPhase.Began:
-                StartStroke(t.position);
-                break;
-            case TouchPhase.Moved:
-            case TouchPhase.Stationary:
-                ExtendStroke(t.position);
-                break;
-            case TouchPhase.Ended:
-            case TouchPhase.Canceled:
+            if (activeTouch == null)
+            {
+                // Our finger is gone — finish cleanly
                 FinishCurrentStroke();
-                break;
+                _drawingFingerId = -1;
+                return;
+            }
+
+            Touch t = activeTouch.Value;
+
+            if (IsOverUI(t.position))
+            {
+                FinishCurrentStroke();
+                _drawingFingerId = -1;
+                return;
+            }
+
+            switch (t.phase)
+            {
+                case TouchPhase.Moved:
+                case TouchPhase.Stationary:
+                    ExtendStroke(t.position);
+                    break;
+                case TouchPhase.Ended:
+                case TouchPhase.Canceled:
+                    FinishCurrentStroke();
+                    _drawingFingerId = -1;
+                    break;
+            }
+        }
+        else
+        {
+            // Not drawing — wait for a new touch to begin
+            for (int i = 0; i < Input.touchCount; i++)
+            {
+                Touch t = Input.GetTouch(i);
+                if (t.phase == TouchPhase.Began && !IsOverUI(t.position))
+                {
+                    _drawingFingerId = t.fingerId;
+                    StartStroke(t.position);
+                    break;
+                }
+            }
         }
     }
 
@@ -151,6 +199,8 @@ public class FreehandDrawer : MonoBehaviour
 
     void StartStroke(Vector2 screenPos)
     {
+        FinishCurrentStroke(); // save any in-progress stroke before starting a new one
+
         Vector3 wp = ScreenToGround(screenPos);
         if (wp == Vector3.zero) return;   // ray missed the floor plane
 

@@ -16,6 +16,10 @@ public class CameraController : MonoBehaviour
     public float zoomSensitivity   = 0.04f;  // fraction of distance per pixel
     public float rotateSensitivity = 1.0f;   // multiplier for two-finger rotate
 
+    /// When true, single-finger touch does not pan/orbit the camera.
+    /// Set this while WallBuilder or FreehandDrawer are actively receiving input.
+    public bool BlockSingleTouch { get; set; } = false;
+
     private float distance = 18f;
     private float pitch    = 50f;
     private float yaw      = 30f;
@@ -50,7 +54,7 @@ public class CameraController : MonoBehaviour
     {
         int count = Input.touchCount;
 
-        if (count == 1 && !wasMultiTouch)
+        if (count == 1 && !wasMultiTouch && !BlockSingleTouch)
         {
             Touch t = Input.GetTouch(0);
             if (t.phase == TouchPhase.Moved)

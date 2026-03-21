@@ -47,6 +47,10 @@ public class AppManager : MonoBehaviour
     public static float UITopHeight    { get; private set; }
     public static float UIBottomHeight { get; private set; }
 
+    // Proposal button blocking — updated every OnGUI frame
+    public static bool ProposalButtonActive { get; private set; }
+    public static Rect ProposalButtonRect   { get; private set; }  // IMGUI coords (Y from top)
+
     void Awake()
     {
         // Scale UI for screen density
@@ -127,11 +131,20 @@ public class AppManager : MonoBehaviour
 
     void ApplyMode(Mode m)
     {
+        // Leaving sketch mode — restore 3D walls before changing anything else
+        if (mode == Mode.Sketch && m != Mode.Sketch)
+            wallBuilder.SetSketchView(false);
+
         mode = m;
         wallBuilder.IsActive   = (m == Mode.Draw || m == Mode.Move);
         wallBuilder.IsMoveMode = (m == Mode.Move);
         if (m != Mode.Move)     wallBuilder.CancelMove();
         if (m == Mode.Navigate) wallBuilder.StopPlacing();
+
+        // In Draw/Sketch/Move modes single-finger touch belongs to the drawing tools,
+        // not to the camera — block camera pan so the map doesn't drift while drawing.
+        if (camCtrl != null)
+            camCtrl.BlockSingleTouch = (m == Mode.Draw || m == Mode.Sketch || m == Mode.Move);
 
         bool isSketch = (m == Mode.Sketch);
         if (freehandDrawer != null)
@@ -139,6 +152,10 @@ public class AppManager : MonoBehaviour
             freehandDrawer.enabled = isSketch;
             if (!isSketch) freehandDrawer.ClearStrokes();
         }
+
+        // Entering sketch mode — hide 3D walls, show flat lines
+        if (isSketch)
+            wallBuilder.SetSketchView(true);
     }
 
     void OnSketchConvert(System.Collections.Generic.List<(Vector3 from, Vector3 to)> walls)
@@ -164,18 +181,24 @@ public class AppManager : MonoBehaviour
         float sh = Screen.height;
         float p  = padding;
 
+        // Safe area insets — handles Dynamic Island, notch, home indicator
+        Rect  safe       = Screen.safeArea;
+        float safeTop    = sh - safe.yMax;   // pixels from top of screen to safe area
+        float safeBottom = safe.yMin;        // pixels from bottom of screen to safe area
+
         // ── Top bar ──────────────────────────────────────────────────────────
-        float topBarH    = btnH + p * 2f;
-        float bottomBarH = btnH * 2f + p * 3f;
+        float topBarH    = safeTop + btnH + p * 2f;
+        float bottomBarH = safeBottom + btnH * 2f + p * 3f;
         // Publish panel heights in Input-space (Y from bottom) for WallBuilder
         UITopHeight    = topBarH;
         UIBottomHeight = bottomBarH;
         DrawPanel(new Rect(0, 0, sw, topBarH));
 
-        // 4 mode buttons
+        // 4 mode buttons — shifted below safe area / Dynamic Island
+        float btnY = safeTop + p;
         float btnW = (sw - p * 5f) / 4f;
 
-        if (GUI.Button(new Rect(p, p, btnW, btnH),
+        if (GUI.Button(new Rect(p, btnY, btnW, btnH),
                        "✏  Рисовать",
                        mode == Mode.Draw ? styleModeActive : styleModeBtn))
         {
@@ -184,7 +207,7 @@ public class AppManager : MonoBehaviour
             showExport = false;
         }
 
-        if (GUI.Button(new Rect(p * 2f + btnW, p, btnW, btnH),
+        if (GUI.Button(new Rect(p * 2f + btnW, btnY, btnW, btnH),
                        "↔  Переместить",
                        mode == Mode.Move ? styleModeActive : styleModeBtn))
         {
@@ -193,7 +216,7 @@ public class AppManager : MonoBehaviour
             showExport = false;
         }
 
-        if (GUI.Button(new Rect(p * 3f + btnW * 2f, p, btnW, btnH),
+        if (GUI.Button(new Rect(p * 3f + btnW * 2f, btnY, btnW, btnH),
                        "✍  Эскиз",
                        mode == Mode.Sketch ? styleModeActive : styleModeBtn))
         {
@@ -202,7 +225,7 @@ public class AppManager : MonoBehaviour
             showExport = false;
         }
 
-        if (GUI.Button(new Rect(p * 4f + btnW * 3f, p, btnW, btnH),
+        if (GUI.Button(new Rect(p * 4f + btnW * 3f, btnY, btnW, btnH),
                        "🔭  Осмотр",
                        mode == Mode.Navigate ? styleModeActive : styleModeBtn))
         {
@@ -250,11 +273,24 @@ public class AppManager : MonoBehaviour
         int   roomCount = wallBuilder.RoomDetector.Rooms.Count;
         string roomBadge = roomCount > 0 ? $"  🏠{roomCount}" : "";
         float aBtnW = (sw - p * 3f) / 2f;
-        if (GUI.Button(new Rect(p, y2, aBtnW, btnH),
-                       $"↩  Отменить  ({wallBuilder.WallCount}){roomBadge}",
-                       styleActionBtn))
+        if (mode == Mode.Sketch)
         {
-            wallBuilder.Undo();
+            int strokeCount = freehandDrawer != null ? freehandDrawer.StrokeCount : 0;
+            if (GUI.Button(new Rect(p, y2, aBtnW, btnH),
+                           $"↩  Отменить линию  ({strokeCount})",
+                           styleActionBtn))
+            {
+                freehandDrawer?.UndoLastStroke();
+            }
+        }
+        else
+        {
+            if (GUI.Button(new Rect(p, y2, aBtnW, btnH),
+                           $"↩  Отменить  ({wallBuilder.WallCount}){roomBadge}",
+                           styleActionBtn))
+            {
+                wallBuilder.Undo();
+            }
         }
 
         if (GUI.Button(new Rect(p * 2f + aBtnW, y2, aBtnW, btnH),
@@ -262,6 +298,32 @@ public class AppManager : MonoBehaviour
                        styleDangerBtn))
         {
             wallBuilder.Clear();
+        }
+
+        // ── Room-completion proposal button ──────────────────────────────────
+        ProposalButtonActive = false;
+        if (mode == Mode.Draw && wallBuilder.HasProposal)
+        {
+            float propW = Mathf.Min(sw * 0.55f, 320f);
+            float propH = btnH * 1.1f;
+
+            // Project the ghost-wall center from world space to screen space,
+            // then convert from Input coords (Y=0 bottom) to IMGUI coords (Y=0 top).
+            Vector3 worldCenter = wallBuilder.PropWorldCenter;
+            Vector3 screenPt    = Camera.main.WorldToScreenPoint(worldCenter);
+            float   guiX        = screenPt.x - propW * 0.5f;
+            float   guiY        = sh - screenPt.y - propH * 0.5f;  // flip Y
+
+            // Keep the button inside the drawable area
+            guiX = Mathf.Clamp(guiX, p, sw - propW - p);
+            guiY = Mathf.Clamp(guiY, topBarH + p, sh - bottomBarH - propH - p);
+
+            var propRect = new Rect(guiX, guiY, propW, propH);
+            ProposalButtonActive = true;
+            ProposalButtonRect   = propRect;
+
+            if (GUI.Button(propRect, "➕  Добавить стены", styleModeActive))
+                wallBuilder.AcceptProposal();
         }
 
         // ── Room labels (world-space projected) ──────────────────────────────
@@ -274,17 +336,43 @@ public class AppManager : MonoBehaviour
         // ── Hint label ───────────────────────────────────────────────────────
         if (mode == Mode.Draw)
         {
-            string snapHint = wallBuilder.LastSnap switch
+            if (camCtrl.IsTopDown)
             {
-                WallBuilder.SnapType.Endpoint  => "🟢 Привязка к точке стены",
-                WallBuilder.SnapType.Alignment => "🔵 Привязка к линии стены",
-                WallBuilder.SnapType.Angle     => "🟡 Привязка к углу 45°",
-                _                              => "⚪ Сетка 0.5 м",
-            };
-            string hint = camCtrl.IsTopDown
-                ? $"Зажмите и тяните — нарисовать стену.  {snapHint}"
-                : "Переключитесь в вид сверху для рисования.";
-            GUI.Label(new Rect(p, topBarH + p, sw - p * 2f, 60f), hint, styleHint);
+                // Orthogonal lock toggle — small button top-right of hint area
+                bool ortho   = wallBuilder.OrthogonalLock;
+                float oBtnW  = btnH * 2.4f;
+                float oBtnH  = btnH * 0.72f;
+                float oBtnX  = sw - oBtnW - p;
+                float oBtnY  = topBarH + p * 0.5f;
+                if (GUI.Button(new Rect(oBtnX, oBtnY, oBtnW, oBtnH),
+                               ortho ? "📐 Орто ✓" : "📐 Орто",
+                               ortho ? styleModeActive : styleModeBtn))
+                    wallBuilder.OrthogonalLock = !ortho;
+
+                // Real-time wall length while dragging
+                float len = wallBuilder.PreviewLength;
+                string lengthStr = len > 0.05f ? $"  {len:F2} м" : "";
+
+                bool closing = wallBuilder.IsClosingSnap;
+                string snapHint = closing
+                    ? "🟢 Замкнуть контур!"
+                    : wallBuilder.LastSnap switch
+                    {
+                        WallBuilder.SnapType.Endpoint  => "🟢 Привязка к точке стены",
+                        WallBuilder.SnapType.Alignment => "🔵 Привязка к линии стены",
+                        WallBuilder.SnapType.Angle     => ortho ? "🟡 Привязка к углу 90°" : "🟡 Привязка к углу 45°",
+                        _                              => "⚪ Сетка 0.5 м",
+                    };
+
+                GUI.Label(new Rect(p, topBarH + p, sw - oBtnW - p * 3f, 60f),
+                          $"Зажмите и тяните — нарисовать стену.{lengthStr}  {snapHint}",
+                          styleHint);
+            }
+            else
+            {
+                GUI.Label(new Rect(p, topBarH + p, sw - p * 2f, 60f),
+                          "Переключитесь в вид сверху для рисования.", styleHint);
+            }
         }
         else if (mode == Mode.Move)
         {
